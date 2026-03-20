@@ -12,6 +12,20 @@ import speech_recognition as sr
 import ffmpeg 
 import os
 import requests
+import base64
+from io import BytesIO
+from gtts import gTTS
+from deep_translator import GoogleTranslator
+
+# === Helper Function for Translation ===
+def translate_text(text, target_lang):
+    if target_lang == 'en' or not text:
+        return text
+    try:
+        return GoogleTranslator(source='auto', target=target_lang).translate(text)
+    except Exception as e:
+        print(f"Translation Error: {e}")
+        return text # Fallback to original text
 
 # === Flask App Setup ===
 app = Flask(__name__, template_folder="templates", static_folder="static")
@@ -56,7 +70,7 @@ except Exception as e:
 def truncate_text(text, max_tokens=200):
     tokens = tokenizer.tokenize(text)
     tokens = tokens[:max_tokens]
-    return tokenizer.convert_tokens_to_string(tokens)
+    return tokenizer.convert_tokens_to_string               (tokens)
 
 # === Routes ===
 @app.route("/")
@@ -72,9 +86,16 @@ def query():
             return jsonify({"error": "No query provided"}), 400
 
         user_query = truncate_text(user_query)
+        lang = data.get("language", "en") # Extract language from frontend
+
         query_engine = index.as_query_engine(similarity_top_k=1)
         response = query_engine.query(user_query)
-        return jsonify({"response": str(response)})
+        response_text = str(response)
+
+        # Translate output
+        translated_response = translate_text(response_text, lang)
+
+        return jsonify({"response": translated_response, "raw_response": response_text})
     except Exception as e:
         return jsonify({"error": f"Query failed: {str(e)}"}), 500
 
@@ -116,9 +137,15 @@ def predict_image():
                 print(f"RAG detailed error: {e}")
                 disposal_guidance = "No disposal guidance found (RAG error)."
 
+            lang = request.form.get("language", "en") # Extract language 
+            translated_guidance = translate_text(disposal_guidance, lang)
+            # We don't necessarily want to translate labels returned by YOLO to maintain technical accuracy,
+            # but you can translate guidance.
+
             return jsonify({
                 "classification": output,  
-                "disposal_guidance": disposal_guidance
+                "disposal_guidance": translated_guidance,
+                "raw_guidance": disposal_guidance
             })
         else:
             return jsonify({"classification": "No object detected"})
@@ -135,22 +162,90 @@ def predict_speech():
 
         webm_path = "temp_audio.webm"
         wav_path = "temp_audio.wav"
-        audio_file.save(webm_path)
+        
+        # Read file contents and ensure it's not 0 bytes
+        file_bytes = audio_file.read()
+        print(f"Received audio file of size: {len(file_bytes)} bytes")
+        if len(file_bytes) == 0:
+            return jsonify({"error": "Received empty audio file"}), 400
+            
+        with open(webm_path, 'wb') as f:
+            f.write(file_bytes)
 
-        ffmpeg.input(webm_path).output(wav_path, format="wav", ar="16000", ac="1").run(overwrite_output=True)
+        import ffmpeg
+        try:
+            (
+                ffmpeg.input(webm_path)
+                .output(wav_path, format="wav", ar="16000", ac="1")
+                .run(overwrite_output=True, capture_stdout=True, capture_stderr=True)
+            )
+        except ffmpeg.Error as e:
+            stderr_output = e.stderr.decode() if e.stderr else "Unknown ffmpeg error"
+            print(f"FFMPEG ERROR: {stderr_output}")
+            return jsonify({"error": f"FFMPEG Error: {stderr_output}"}), 500
 
         recognizer = sr.Recognizer()
         with sr.AudioFile(wav_path) as source:
             audio = recognizer.record(source)
 
-        text = recognizer.recognize_google(audio)
-
-        os.remove(webm_path)
-        os.remove(wav_path)
+        try:
+            text = recognizer.recognize_google(audio)
+        except sr.UnknownValueError:
+            return jsonify({"error": "No speech detected in the audio. Please speak clearly and try again."}), 400
+        except sr.RequestError as e:
+            return jsonify({"error": f"Speech recognition service error: {e}"}), 502
 
         return jsonify({"response": text})
     except Exception as e:
         return jsonify({"error": f"Audio processing failed: {str(e)}"}), 500
+    finally:
+        # Save a debug copy so the user can verify their microphone is working
+        import shutil
+        if os.path.exists(wav_path):
+            try:
+                shutil.copy(wav_path, "debug_last_audio.wav")
+            except:
+                pass
+                
+        # Cleanup temp files
+        for f in [webm_path, wav_path]:
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except:
+                    pass
+
+@app.route("/synthesize_speech", methods=["POST"])
+def synthesize_speech():
+    """Isolated endpoint exactly for text-to-speech, without touching other logic."""
+    try:
+        data = request.get_json()
+        text = data.get("text", "")
+        lang = data.get("language", "en") # 'en', 'hi', or 'kn'
+
+        if not text:
+            return jsonify({"error": "No text provided"}), 400
+
+        # Mapping 'kn' to 'kn' and 'hi' to 'hi' as gTTS uses standard 2-letter codes.
+        # Fallback to 'en' if the language is unsupported.
+        try:
+            tts = gTTS(text=text, lang=lang)
+        except ValueError:
+            # If gTTS throws error for language, fallback to english
+            tts = gTTS(text=text, lang='en')
+
+        # Save to memory instead of writing to disk to avoid I/O bottlenecks
+        fp = BytesIO()
+        tts.write_to_fp(fp)
+        fp.seek(0)
+        
+        # Convert to base64 so it can be easily sent to the React frontend
+        encoded_audio = base64.b64encode(fp.read()).decode("utf-8")
+        
+        return jsonify({"audio": encoded_audio})
+    except Exception as e:
+        print(f"Speech Synthesis Error: {e}")
+        return jsonify({"error": f"TTS failed: {str(e)}"}), 500
 
 if __name__ == "__main__":
     app.run(debug=True, threaded=True)

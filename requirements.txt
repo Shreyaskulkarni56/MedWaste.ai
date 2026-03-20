@@ -36,7 +36,9 @@ python-dotenv
 PyYAML
 requests
 scikit-learn
-sentence-transformers
+sentence-transformers>=4.38.2
+Pillow>=10.2.0
+deep-translator>=1.11.4
 sounddevice
 SpeechRecognition
 torch
@@ -47,3 +49,4 @@ ultralytics
 uvicorn
 vosk
 werkzeug
+gtts
